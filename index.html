@@ -267,6 +267,86 @@
 
     const classesCollectionRef = collection(db, 'artifacts', appId, 'public', 'data', 'classes');
 
+    // ---- 공용 자동 보고 통로 (sea-modified · company_events) ----
+    const COMPANY_EVENTS_FIREBASE_CONFIG = {
+      apiKey: "AIzaSyB3vZHCDCIOZ09kWAOrZFOxowwO4wY2uXw",
+      authDomain: "sea-modified.firebaseapp.com",
+      projectId: "sea-modified",
+      storageBucket: "sea-modified.firebasestorage.app",
+      messagingSenderId: "520643924522",
+      appId: "1:520643924522:web:fa2f1c4d1be2798bd3e953"
+    };
+    const COMPANY_EVENTS_PATH = ['artifacts', 'sea-portal-default', 'public', 'data', 'company_events'];
+    let companyEventsDbPromise = null;
+    let companyEventsAppRef = null;
+    let companyEventsDbRef = null;
+
+    function getCompanyEventsDb() {
+      if (companyEventsDbPromise) return companyEventsDbPromise;
+      companyEventsDbPromise = (async () => {
+        if (companyEventsDbRef) return companyEventsDbRef;
+        if (!companyEventsAppRef) companyEventsAppRef = initializeApp(COMPANY_EVENTS_FIREBASE_CONFIG, 'sea-timetable-company-events');
+        const ceDb = getFirestore(companyEventsAppRef);
+        companyEventsDbRef = ceDb;
+        const ceAuth = getAuth(companyEventsAppRef);
+        try { await signInAnonymously(ceAuth); } catch (e) { console.warn('company_events 익명 인증 실패:', e && (e.code || e.message)); }
+        return ceDb;
+      })().catch(err => { companyEventsDbPromise = null; throw err; });
+      return companyEventsDbPromise;
+    }
+
+    async function sendCompanyEvent(payload) {
+      try {
+        const ceDb = await getCompanyEventsDb();
+        const eventsCol = collection(ceDb, ...COMPANY_EVENTS_PATH);
+        const eventRef = doc(eventsCol);
+        await setDoc(eventRef, payload);
+      } catch (err) {
+        // 자동 보고 실패는 절대 원래 저장을 막지 않습니다.
+        console.warn('company_events 자동 보고 전송 실패(원래 저장은 정상):', err && (err.code || err.message));
+      }
+    }
+
+    function buildTimetableEventPayload(cls, action) {
+      const c = cls || {};
+      const isCreated = action === 'created';
+      const isDeleted = action === 'deleted';
+      const actionLabel = isCreated ? '시간표 수업 추가' : (isDeleted ? '시간표 수업 삭제' : '시간표 수업 수정');
+      const when = `${c.day || '-'}요일 ${c.start || '--:--'}~${c.end || '--:--'}`;
+      const name = c.name || '수업';
+      const note = (c.note || '').trim();
+      const title = `${actionLabel} — ${name} (${when})`;
+      const summary = isCreated
+        ? `${when}에 '${name}' 수업이 새로 등록되었습니다.${note ? ` (메모: ${note})` : ''}`
+        : (isDeleted ? `${when}의 '${name}' 수업이 시간표에서 삭제되었습니다.` : `${when}의 '${name}' 수업 정보가 수정되었습니다.`);
+      const details = [
+        `· 수업명: ${name}`,
+        `· 요일/시간: ${when}`,
+        `· 메모: ${note || '없음'}`,
+        `· 색상 구분: ${c.color || '-'}`
+      ].join('\n');
+      return {
+        dept: 'timetable',
+        manager: '서연 매니저',
+        action: action || 'updated',
+        title,
+        summary,
+        details,
+        meta: [
+          { key: '수업명', value: name },
+          { key: '요일', value: `${c.day || '-'}요일` },
+          { key: '시간', value: `${c.start || '--:--'}~${c.end || '--:--'}` },
+          { key: '메모', value: note || '없음' }
+        ],
+        status: isCreated ? 'CREATED' : (isDeleted ? 'DELETED' : 'UPDATED'),
+        actionUrl: 'https://realtorgi.github.io/timetable/',
+        source: 'timetable',
+        recordId: c.id || '',
+        createdAt: Date.now()
+      };
+    }
+
+
     const defaultClasses = [
       { id: '1', name: '성인독해', day: '수', start: '12:50', end: '13:50', color: 'amber', note: '성인 독해반' },
       { id: '2', name: '중1', day: '수', start: '15:30', end: '16:30', color: 'green', note: '중등 기초' },
@@ -489,7 +569,8 @@
         return;
       }
 
-      const id = document.getElementById('classId').value || 'c_' + Date.now();
+      const existingClassId = document.getElementById('classId').value;
+      const id = existingClassId || 'c_' + Date.now();
       const name = document.getElementById('className').value.trim();
       const day = document.getElementById('classDay').value;
       const color = document.getElementById('classColor').value;
@@ -509,6 +590,8 @@
         await setDoc(doc(classesCollectionRef, id), classData);
         updateSyncBadge('connected', '실시간 연동됨 (저장 완료)');
         closeModal();
+        // [자동 보고] 저장 성공 → company_events 로 상세 이벤트 전송 (전송 실패는 내부 try/catch 로 무시)
+        await sendCompanyEvent(buildTimetableEventPayload(classData, existingClassId ? 'updated' : 'created'));
       } catch (err) {
         console.error('Save error:', err);
         updateSyncBadge('error', '저장 오류 발생');
@@ -519,6 +602,7 @@
     document.getElementById('deleteClassBtn').addEventListener('click', () => {
       const id = document.getElementById('classId').value;
       if (!id || !currentUser) return;
+      const removedClass = currentClasses.find(c => c.id === id) || { id };
 
       showCustomAlert('이 수업을 시간표에서 삭제하시겠습니까?', true, async () => {
         try {
@@ -526,6 +610,8 @@
           await deleteDoc(doc(classesCollectionRef, id));
           updateSyncBadge('connected', '실시간 연동됨 (삭제 완료)');
           closeModal();
+          // [자동 보고] 삭제 성공 → company_events 로 상세 이벤트 전송
+          await sendCompanyEvent(buildTimetableEventPayload(removedClass, 'deleted'));
         } catch (err) {
           console.error('Delete error:', err);
           updateSyncBadge('error', '삭제 오류 발생');
@@ -555,6 +641,23 @@
           await batch.commit();
           updateSyncBadge('connected', '실시간 연동됨 (초기화 완료)');
           showCustomAlert('원본 시간표 데이터로 초기화되었습니다.');
+          // [자동 보고] 초기화 성공 → company_events 로 INFO 이벤트 전송
+          await sendCompanyEvent({
+            dept: 'timetable',
+            manager: '서연 매니저',
+            action: 'reset',
+            title: `시간표 초기화 — 기본 시간표 ${defaultClasses.length}개 수업으로 복원`,
+            summary: `시간표가 기본 시간표(${defaultClasses.length}개 수업)로 초기화되었습니다. (초기화 전 ${snapshot.size}개 수업)`,
+            details: [`· 복원된 수업 수: ${defaultClasses.length}개`, `· 초기화 전 수업 수: ${snapshot.size}개`, '· 원본(default) 시간표 데이터로 전체 복원'].join('\n'),
+            meta: [
+              { key: '복원 수업 수', value: `${defaultClasses.length}개` },
+              { key: '초기화 전 수업 수', value: `${snapshot.size}개` }
+            ],
+            status: 'INFO',
+            actionUrl: 'https://realtorgi.github.io/timetable/',
+            source: 'timetable',
+            createdAt: Date.now()
+          });
         } catch (err) {
           console.error('Reset error:', err);
           updateSyncBadge('error', '초기화 오류');
